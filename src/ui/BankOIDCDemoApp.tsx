@@ -1,17 +1,21 @@
 /**
  * BankOIDCDemoApp - Main React component for banking OIDC demo
  *
- * This component demonstrates:
- * - OIDC/PKCE authentication flow with WSO2 Identity Server
- * - OAuth2 token management and refresh
- * - Fetching account and transaction data from APIs
- * - Email OTP authentication for transaction authorization
- * - Floating chat assistant for transaction inquiries
+ * This component demonstrates a complete OAuth2/OIDC banking workflow:
+ * - **Standard Login**: PKCE Authorization Code flow with WSO2 Identity Server
+ * - **Token Management**: Securely stores and refreshes OAuth2 tokens
+ * - **Account Overview**: Fetches user info and account balances from APIM
+ * - **Transaction History**: Displays recent transactions with pagination
+ * - **Email OTP Flow**: Multi-step transaction authorization (OTP → Code Exchange → API Call)
+ * - **Chat Assistant**: Floating panel for AI-powered transaction inquiries
  *
- * The component manages multiple auth flows:
- * 1. Standard PKCE authorization code flow
- * 2. Email OTP flow for transaction authorization
- * 3. Token refresh mechanism
+ * Authentication Flows:
+ * 1. startLogin() → PKCE authorization → Token exchange → Fetch accounts/userinfo
+ * 2. startEmailOtp() → OTP request → submitOtp() → Token exchange → Add transaction
+ * 3. Logout with RP-initiated flow clears server session and local tokens
+ *
+ * State is persisted in sessionStorage for reload resilience.
+ * Tokens include _client_id to track which client was used for refresh operations.
  */
 
 import React, { useEffect, useRef, useState } from "react";
@@ -109,7 +113,16 @@ export default function BankOIDCDemoApp() {
   const [transactionSuccess, setTransactionSuccess] = useState(false); // Success flag after OTP exchange
   const [transactionsExpanded, setTransactionsExpanded] = useState(true); // Collapse/expand UI state
 
-  // Fetch userinfo + accounts when tokens available
+  /**
+   * Effect: Fetch user profile and account list after successful login
+   *
+   * When tokens change (after successful PKCE login or OTP flow):
+   * 1. GET /oauth2/userinfo → User claims (email, name, etc.)
+   * 2. GET /accountDetails/1/getAccounts → Bank account balances
+   *
+   * Accounts are marked as "refreshing" for 2s to trigger animation.
+   * Errors are captured and displayed in the UI.
+   */
   useEffect(() => {
     (async () => {
       if (!tokens) return;
@@ -126,7 +139,7 @@ export default function BankOIDCDemoApp() {
 
       try {
         const list = await fetchAccounts(tokens.access_token);
-        // Mark all accounts as refreshing
+        // Mark all accounts as refreshing to trigger animation
         setRefreshingAccounts(new Set(list.map(acc => acc.name)));
         setAccounts(list);
         // Fade animation completes after 2 seconds
@@ -137,8 +150,23 @@ export default function BankOIDCDemoApp() {
     })();
   }, [tokens]);
 
+  /**
+   * startLogin - Initiates PKCE Authorization Code flow
+   *
+   * Steps:
+   * 1. Generate PKCE parameters:
+   *    - code_verifier: 64-char random string (stored in sessionStorage)
+   *    - code_challenge: SHA-256(code_verifier) Base64URL-encoded
+   *    - state: 24-char random string (CSRF protection)
+   * 2. Redirect to IS /authorize endpoint with PKCE params
+   * 3. User authenticates on IS and approves scopes
+   * 4. IS redirects back with authorization code + state
+   * 5. useEffect catches redirect, calls exchangeCodeForTokens()
+   *
+   * @param clientId Optional specific client to use (defaults to CLIENT_ID)
+   */
   async function startLogin(clientId?: string) {
-    // Guard: if an event (object) was passed by mistake, ignore it
+    // Guard: if an event object was passed instead of string, ignore it (React onClick safety)
     if (clientId && typeof clientId !== "string") {
       clientId = undefined;
     }
@@ -147,9 +175,11 @@ export default function BankOIDCDemoApp() {
     const codeVerifier = randomString(64);
     const codeChallenge = await sha256(codeVerifier);
     const state = randomString(24);
+
+    // Store PKCE state for validation and token exchange
     saveSession("pkce_state", state);
     saveSession(`pkce_verifier:${state}`, codeVerifier);
-    // Persist which client_id started this auth flow so token exchange/refresh can use it
+    // Persist client_id so token exchange can use correct client for refresh
     saveSession(`pkce_client:${state}`, clientId || C.CLIENT_ID);
 
     const authUrl = new URL(C.AUTHORIZATION_ENDPOINT);
@@ -164,19 +194,36 @@ export default function BankOIDCDemoApp() {
     window.location.assign(authUrl.toString());
   }
 
+  /**
+   * emailOtpFlow - Initiates email OTP authentication flow
+   *
+   * This is Step 1 of the OTP flow:
+   * POST /authorize with response_mode=direct to get flowId and authenticatorId
+   *
+   * The username is extracted from the id_token JWT to auto-populate the OTP request.
+   * Server responds with flowId + authenticatorId which submitOtp() will use.
+   *
+   * @param clientId Optional OTP client (defaults to CLIENT_ID2)
+   * @returns { flowId, authenticatorId, links, ... } OTP flow metadata
+   */
   async function emailOtpFlow(clientId?: string) {
-    // choose client id passed in or fallback to CLIENT_ID2
+    // Use provided client or fall back to CLIENT_ID2 (dedicated OTP client)
     const usedClient = clientId || C.CLIENT_ID2;
 
-    // attempt to get tokens from state first, then from session storage
+    // Get tokens from state first, fall back to sessionStorage
     const currentTokens = tokens || loadSession("tokens");
 
-    // helper to decode JWT payload (base64url)
+    /**
+     * Helper: Decode JWT payload (base64url without padding)
+     * @param token JWT token string
+     * @returns Parsed payload object or null if invalid
+     */
     function parseJwt(token: string | undefined) {
       if (!token) return null;
       try {
         const parts = token.split(".");
         if (parts.length < 2) return null;
+        // Base64URL decode: replace - and _, add padding
         let payload = parts[1].replace(/-/g, "+").replace(/_/g, "/");
         while (payload.length % 4) payload += "=";
         const json = atob(payload);
@@ -186,15 +233,12 @@ export default function BankOIDCDemoApp() {
       }
     }
 
-    // extract isk claim and email claim from id_token if present
-    //let sessionId: string | undefined;
+    // Extract username from id_token payload to auto-fill OTP request
+    // (Some flows may also use sessionId/isk for linking, currently commented out)
     let username: string | undefined;
     const idToken = currentTokens?.id_token;
     const payload = parseJwt(idToken);
     if (payload && typeof payload === "object") {
-      // if (payload.isk) {
-      //   sessionId = String(payload.isk);
-      // }
       if (payload.username) {
         username = String(payload.username);
       }
@@ -236,7 +280,15 @@ export default function BankOIDCDemoApp() {
     return res.json();
   }
 
-  // start email OTP request and show OTP input
+  /**
+   * startEmailOtp - Initiates OTP request and shows OTP input UI
+   *
+   * Calls emailOtpFlow() and normalizes the response to extract flowId, authenticatorId, and authnHref.
+   * Handles multiple response shape variations from different IS versions.
+   * Shows OTP input box for user to enter code from email.
+   *
+   * @param clientId Optional OTP client (defaults to CLIENT_ID2)
+   */
   async function startEmailOtp(clientId?: string) {
     setOtpError(null);
     setOtpResponse(null);
@@ -244,7 +296,8 @@ export default function BankOIDCDemoApp() {
     try {
       const res = await emailOtpFlow(clientId);
 
-      // normalize common locations for flowId and authenticatorId so submitOtp can read them directly
+      // Normalize flowId from various possible response field names
+      // Different IS versions may use different field names for the session identifier
       const flowId =
         res?.flowId ||
         res?.flowID ||
@@ -253,7 +306,8 @@ export default function BankOIDCDemoApp() {
         res?.sessionState ||
         null;
 
-      // Prefer nextStep.authenticators[0].authenticatorId when present (matches provided /authorize response)
+      // Normalize authenticatorId from various response structures
+      // Prefer nextStep.authenticators[0].authenticatorId (standard structure)
       const authenticatorId =
         res?.nextStep?.authenticators?.[0]?.authenticatorId ||
         res?.authenticatorId ||
@@ -264,9 +318,10 @@ export default function BankOIDCDemoApp() {
         res?.stepInfo?.options?.[0]?.id ||
         null;
 
-      // prefer link for the authn endpoint if provided
+      // Extract authn endpoint URL from links array (where to submit OTP)
       const authnHref = res?.links?.[0]?.href || res?.links?.find?.((l:any)=>/authn/i.test(l?.href))?.href || null;
 
+      // Store normalized response for submitOtp() to reference
       const normalized = { ...res, flowId, authenticatorId, authnHref };
 
       setOtpResponse(normalized);
@@ -279,13 +334,24 @@ export default function BankOIDCDemoApp() {
     }
   }
 
-  // submit OTP (wire to /authn using flowId + authenticatorId from authorize response)
+  /**
+   * submitOtp - Submit OTP code and complete transaction authorization
+   *
+   * Multi-step process:
+   * 1. POST /authn with flowId, authenticatorId, and OTP code
+   * 2. If flowStatus=SUCCESS_COMPLETED and authCode returned:
+   *    3. Exchange authCode for tokens using CLIENT_ID2
+   *    4. Call ADD_TRANSACTION API with new tokens
+   *    5. Show success message
+   *
+   * Normalizes response field names to handle different IS versions.
+   */
   async function submitOtp() {
     setOtpError(null);
     if (!otpValue) { setOtpError("Enter OTP"); return; }
     if (!otpResponse) { setOtpError("Missing authorize response (no flow data)"); return; }
 
-    // try common locations for flowId
+    // Extract flowId from normalized response (already extracted by startEmailOtp)
     const flowId =
       otpResponse.flowId ||
       otpResponse.flowID ||
@@ -294,7 +360,7 @@ export default function BankOIDCDemoApp() {
       otpResponse.sessionState ||
       null;
 
-    // try common locations for authenticatorId (pick first available)
+    // Extract authenticatorId from normalized response
     const authenticatorId =
       otpResponse.authenticatorId ||
       otpResponse.nextStep?.authenticators?.[0]?.authenticatorId ||
@@ -310,6 +376,7 @@ export default function BankOIDCDemoApp() {
 
     setOtpRequesting(true);
     try {
+      // Step 1: Send OTP to /authn endpoint
       const body = {
         flowId: String(flowId),
         selectedAuthenticator: {
@@ -336,10 +403,10 @@ export default function BankOIDCDemoApp() {
         throw new Error(`OTP verify failed (${res.status}). ${txt}`);
       }
 
-      // Keep the authn response for debugging / next steps
+      // Store authn response for debugging
       setOtpResponse(json);
 
-      // If authn completed and returned an authorization code, exchange it for tokens using CLIENT_ID2
+      // Step 2: If OTP verified successfully, exchange authorization code for tokens
       const authCode = json?.authData?.code;
       if (json?.flowStatus === "SUCCESS_COMPLETED" && authCode) {
         try {
@@ -347,7 +414,7 @@ export default function BankOIDCDemoApp() {
           tokenBody.set("grant_type", "authorization_code");
           tokenBody.set("code", String(authCode));
           tokenBody.set("redirect_uri", C.REDIRECT_URI);
-          tokenBody.set("client_id", C.CLIENT_ID2);
+          tokenBody.set("client_id", C.CLIENT_ID2); // Use OTP client for token exchange
 
           const tokenRes = await fetch(C.TOKEN_ENDPOINT, {
             method: "POST",
@@ -363,21 +430,21 @@ export default function BankOIDCDemoApp() {
           const tokenJson = await tokenRes.json().catch(() => null);
           if (!tokenJson) throw new Error("Token response (CLIENT_ID2) not JSON.");
 
-          // persist client id used with tokens and save session
+          // Mark tokens with the client_id used (for future refresh operations)
           try { (tokenJson as any)._client_id = C.CLIENT_ID2; } catch {}
           setTokens(tokenJson);
           saveSession("tokens", tokenJson);
         } catch (e:any) {
-          // surface token exchange error to OTP UI
           throw new Error(`Post-OTP token exchange error: ${e?.message || String(e)}`);
         }
       }
 
-      // treat success: hide OTP input and clear value
+      // Step 3: OTP verified and tokens obtained - hide OTP UI
       setOtpVisible(false);
       setOtpValue("");
 
-      // Use a bearer token from the stored token JSON (try common fields)
+      // Step 4: Extract bearer token from OTP-authenticated tokens
+      // Try multiple field names for flexibility across API versions
       const bearerToken =
         tokens.access_token ||
         tokens.accessToken ||
@@ -390,6 +457,7 @@ export default function BankOIDCDemoApp() {
         return;
       }
 
+      // Step 5: Submit transaction using OTP-authenticated access token
       const res1 = await fetch(API_CONFIG.ADD_TRANSACTION_URL, {
         method: "POST",
         headers: {
@@ -409,6 +477,7 @@ export default function BankOIDCDemoApp() {
         throw new Error(`Transaction failed (${res1.status}). ${txt}`);
       }
 
+      // Step 6: Transaction succeeded - show success message
       setTransactionSuccess(true);
       // Auto-hide success message after 3 seconds
       setTimeout(() => setTransactionSuccess(false), 3000);
@@ -420,24 +489,44 @@ export default function BankOIDCDemoApp() {
     }
   }
 
-  // Single-invoke code consumption (avoid double token calls)
+  /**
+   * Effect: Single-invoke code consumption (prevent double token exchanges)
+   *
+   * React StrictMode in dev mode can mount/unmount effects twice, causing duplicate
+   * /token endpoint calls. This effect prevents that with:
+   * 1. exchangingRef.current - in-memory gate (faster)
+   * 2. sessionStorage key tracking - persistence across HMR
+   *
+   * When authorization code arrives in URL:
+   * 1. Validate state parameter matches stored state (CSRF protection)
+   * 2. Check if code was already consumed (prevent duplicates)
+   * 3. Call exchangeCodeForTokens() to POST to /token
+   * 4. Clean up URL params to remove code/state
+   * 5. Set tokens state → triggers userInfo + accounts fetch
+   *
+   * Runs once on mount due to empty dependency array.
+   */
   useEffect(() => {
     const url = new URL(window.location.href);
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state");
     const storedState = loadSession("pkce_state");
 
+    // Early exit: no code in URL or state mismatch
     if (!code || !state || state !== storedState) return;
 
+    // Check if this exact code was already consumed (prevents double-exchange)
     const usedKey = `pkce_code_used:${state}:${code}`;
     const alreadyUsed = sessionStorage.getItem(usedKey);
     if (alreadyUsed || exchangingRef.current) return;
 
+    // Mark as being processed (both memory and session storage)
     exchangingRef.current = true;
     sessionStorage.setItem(usedKey, "1");
 
     (async () => {
       await exchangeCodeForTokens(code, state);
+      // Clean up URL to remove sensitive code/state parameters
       url.searchParams.delete("code");
       url.searchParams.delete("state");
       url.searchParams.delete("session_state");
@@ -446,55 +535,93 @@ export default function BankOIDCDemoApp() {
     })();
   }, []);
 
+  /**
+   * exchangeCodeForTokens - Exchange authorization code for OAuth2 tokens
+   *
+   * Core PKCE flow step:
+   * POST /token with authorization_code grant type and code_verifier.
+   *
+   * The code_verifier must match the code_challenge sent in /authorize
+   * (SHA-256 hash of code_verifier). This prevents authorization code theft.
+   *
+   * Stores _client_id with tokens for tracking which client was used
+   * (important for token refresh if using multiple clients).
+   *
+   * @param code Authorization code from /authorize callback
+   * @param state State parameter (used to retrieve stored code_verifier)
+   */
   async function exchangeCodeForTokens(code: string, state?: string) {
     try {
+      // Retrieve code_verifier from sessionStorage (stored by startLogin)
       const codeVerifier =
         (state && loadSession(`pkce_verifier:${state}`)) ||
         loadSession("pkce_verifier");
-      // client id used for this auth flow (saved in startLogin)
+
+      // Retrieve client_id used for this flow (important for multi-client scenarios)
       const clientIdUsed =
         (state && loadSession(`pkce_client:${state}`)) ||
         C.CLIENT_ID;
+
       if (!codeVerifier) { setError("Missing PKCE verifier. Please sign in again."); return; }
 
+      // POST to token endpoint with PKCE parameters
       const body = new URLSearchParams();
       body.set("grant_type", "authorization_code");
       body.set("client_id", clientIdUsed);
       body.set("code", code);
       body.set("redirect_uri", C.REDIRECT_URI);
-      body.set("code_verifier", codeVerifier);
+      body.set("code_verifier", codeVerifier); // PKCE proof of code generation
 
       const res = await fetch(C.TOKEN_ENDPOINT, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body,
       });
+
       if (!res.ok) {
         const txt = await res.text().catch(() => "");
         setError(`Token exchange failed (${res.status}). ${txt || "See Network tab."}`);
         return;
       }
+
       const json = await res.json().catch(() => null);
       if (!json) { setError("Token response not JSON."); return; }
-      // persist which client_id was used together with tokens for future refreshs
+
+      // Store client_id with tokens for future refresh operations
+      // (when refreshing, use the same client that was used for initial auth)
       try { (json as any)._client_id = clientIdUsed; } catch {}
       setTokens(json);
       saveSession("tokens", json);
-      if (state) { try { sessionStorage.removeItem(`pkce_verifier:${state}`); sessionStorage.removeItem(`pkce_client:${state}`); } catch {} }
+
+      // Clean up PKCE state from sessionStorage (consumed)
+      if (state) {
+        try {
+          sessionStorage.removeItem(`pkce_verifier:${state}`);
+          sessionStorage.removeItem(`pkce_client:${state}`);
+        } catch {}
+      }
     } catch (e: any) {
       setError(`Token exchange error: ${e?.message || String(e)}`);
     }
   }
 
-  // New: fetch recent transactions using stored tokens
+  /**
+   * fetchRecentTransactions - Fetch recent transactions from APIM
+   *
+   * Calls POST /RecentTransactions/1/recentTransactions with bearer token.
+   * Displays transactions in collapsible UI section.
+   *
+   * Note: Requires valid access_token from login or OTP flow.
+   */
   async function fetchRecentTransactions() {
     setError("");
-    setTransactions(null); // indicate loading
+    setTransactions(null); // Set null to indicate loading state
     setTxLoading(true);
     try {
       if (!tokens) { setError("No tokens available"); setTxLoading(false); return; }
 
-      // Use a bearer token from the stored token JSON (try common fields)
+      // Extract bearer token from stored tokens object
+      // Try multiple field names for compatibility with different response formats
       const bearerToken =
         tokens.access_token ||
         tokens.accessToken ||
@@ -508,6 +635,7 @@ export default function BankOIDCDemoApp() {
         return;
       }
 
+      // POST to APIM transactions endpoint with bearer token
       const res = await fetch(API_CONFIG.RECENT_TRANSACTIONS_URL, {
         method: "POST",
         headers: {
@@ -538,6 +666,12 @@ export default function BankOIDCDemoApp() {
     }
   }
 
+  /**
+   * clearSession - Clear all client-side authentication state
+   *
+   * Clears React state and sessionStorage.
+   * Does not call server logout (use rpLogout for that).
+   */
   function clearSession() {
     setTokens(null);
     setUserInfo(null);
@@ -545,6 +679,19 @@ export default function BankOIDCDemoApp() {
     try { sessionStorage.removeItem("tokens"); } catch {}
   }
 
+  /**
+   * rpLogout - RP-Initiated Logout (OpenID Connect)
+   *
+   * Performs server-side logout:
+   * GET /oidc/logout?id_token_hint=<id_token>&post_logout_redirect_uri=<app_url>
+   *
+   * Clears:
+   * - IS server-side session
+   * - Client-side React state and sessionStorage
+   * - Optionally redirects back to app (per post_logout_redirect_uri)
+   *
+   * See: https://openid.net/specs/openid-connect-session-1_0.html#RPLogout
+   */
   function rpLogout() {
     const url = new URL(C.ENDSESSION_ENDPOINT);
     if (tokens?.id_token) url.searchParams.set("id_token_hint", tokens.id_token);
