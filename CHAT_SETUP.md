@@ -29,7 +29,7 @@ The server will start on **http://localhost:3002**
 ### 3. Environment Variables
 The Gemini API key is hardcoded in `server.js`:
 ```javascript
-const GEMINI_API_KEY = "AIzaSyBLSY3-OFt045Rq2_JXf7zKwQ5B3My7mzM";
+const GEMINI_API_KEY = "<TBA>";
 ```
 
 If needed to change, update `server.js` line 9.
